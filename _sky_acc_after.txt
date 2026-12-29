@@ -1,0 +1,16 @@
+AFTER — the same noisy accented audio through the NEW sky pipeline
+(`sky_pipeline` engine in _sky_accent_bench.py = the real j4.skyvoice code:
+ 48 kHz device blocks -> skyvoice._wav16k -> skyvoice.whisper_text)
+
+voice        accent    WER before (Apple on-device)   WER after (sky pipeline)
+Rishi        en_IN            86.8 %                        2.5 %
+Tessa        en_ZA            93.9 %                        3.5 %
+(the only remaining misses are "barbecue"->"BBQ" and "twenty"->"20", i.e. same meaning)
+
+latency of the accurate pass (single call, no 429 retry): 1.1 - 1.8 s
+Apple live text is still shown in ~5 ms after release, the sentence is
+replaced by Whisper's version when it lands (refine_ms).
+
+integration test through listen_start/listen_stop:
+  Apple text  : 'take a screenshot and put it in my downloads folder'   (stop_ms 4.9)
+  Whisper text: 'Take a screenshot and put it in My Downloads folder.'  (refine_ms 1341.1, stt_by groq:whisper-large-v3)

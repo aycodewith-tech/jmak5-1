@@ -1,0 +1,14 @@
+BASELINE — accent accuracy at 8 dB SNR (noise mixed into `say` voices)
+6 accents: en_AU Karen, en_GB Daniel, en_IE Moira, en_IN Rishi, en_ZA Tessa, en_US Samantha
+6 sentences each = 36 utterances, WER averaged per voice (see _sky_accent_bench.py)
+
+engine                mean WER   avg latency
+apple on-device        52.6 %     9809 ms     <- what skyvoice did (on_device="auto")
+apple server           59.4 %      477 ms     <- kAFAssistantErrorDomain 7 after ~12 calls (rate limited)
+groq whisper-large-v3   1.8 %     1168 ms
+groq whisper-v3-turbo   1.7 %     1108 ms
+
+per voice (on-device / whisper-v3):
+  en_AU 19.1% / 2.0%    en_GB 49.9% / 2.5%    en_IE 77.0% / 1.0%
+  en_IN 86.8% / 1.0%    en_ZA 93.9% / 3.5%    en_US 71.7% / 1.0%
+clean (no noise), all engines: 0.0 % WER  (so the test is not a gimme, it is the accent+noise)

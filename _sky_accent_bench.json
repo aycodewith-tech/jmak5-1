@@ -1,0 +1,94 @@
+{
+ "summary": {
+  "sky_pipeline": {
+   "wer": 0.0299,
+   "ms": 6622.8
+  }
+ },
+ "rows": [
+  {
+   "voice": "Rishi",
+   "locale": "en_IN",
+   "ref": "What is on my screen right now?",
+   "sky_pipeline": "What is on my screen right now?",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Rishi",
+   "locale": "en_IN",
+   "ref": "Open Safari and search for the weather in Melbourne.",
+   "sky_pipeline": "Open Safari and search for the weather in Melbourne.",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Rishi",
+   "locale": "en_IN",
+   "ref": "Remind me to call the dentist tomorrow at half past three.",
+   "sky_pipeline": "Remind me to call the dentist tomorrow at half past three.",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Rishi",
+   "locale": "en_IN",
+   "ref": "Write a short email to my sister about the weekend barbecue.",
+   "sky_pipeline": "Write a short email to my sister about the weekend BBQ.",
+   "sky_pipeline_wer": 0.091
+  },
+  {
+   "voice": "Rishi",
+   "locale": "en_IN",
+   "ref": "Take a screenshot and put it in my downloads folder.",
+   "sky_pipeline": "Take a screenshot and put it in my downloads folder.",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Rishi",
+   "locale": "en_IN",
+   "ref": "Read out the last message from WhatsApp and reply that I will be there in twenty minutes.",
+   "sky_pipeline": "Read out the last message from WhatsApp and reply that I will be there in 20 minutes.",
+   "sky_pipeline_wer": 0.059
+  },
+  {
+   "voice": "Tessa",
+   "locale": "en_ZA",
+   "ref": "What is on my screen right now?",
+   "sky_pipeline": "What is on my screen right now?",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Tessa",
+   "locale": "en_ZA",
+   "ref": "Open Safari and search for the weather in Melbourne.",
+   "sky_pipeline": "Open Safari and search for the weather in Melbourne",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Tessa",
+   "locale": "en_ZA",
+   "ref": "Remind me to call the dentist tomorrow at half past three.",
+   "sky_pipeline": "Remind me to call the dentist tomorrow at half past three.",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Tessa",
+   "locale": "en_ZA",
+   "ref": "Write a short email to my sister about the weekend barbecue.",
+   "sky_pipeline": "Write a short email to my sister about the weekend BBQ",
+   "sky_pipeline_wer": 0.091
+  },
+  {
+   "voice": "Tessa",
+   "locale": "en_ZA",
+   "ref": "Take a screenshot and put it in my downloads folder.",
+   "sky_pipeline": "Take a screenshot and put it in my downloads folder.",
+   "sky_pipeline_wer": 0.0
+  },
+  {
+   "voice": "Tessa",
+   "locale": "en_ZA",
+   "ref": "Read out the last message from WhatsApp and reply that I will be there in twenty minutes.",
+   "sky_pipeline": "Leave out the last message from WhatsApp and reply that I will be there in 20 minutes.",
+   "sky_pipeline_wer": 0.118
+  }
+ ]
+}
