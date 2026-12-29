@@ -2,12 +2,9 @@
 [![How it works](https://www.gitskins.com/api/badge/diagram?repo=aycodewith-tech/jmak5)](https://www.gitskins.com/aycodewith-tech/jmak5)
 
 This build takes the macOS agent harness to **JMAK5.1: a full AI agent automation
-harness**. The trading side is gone and 20 new feature areas are in.
+harness**. 20 new feature areas are in.
 
-Nothing in the original agent loop was rewritten — every new capability is an
-additive module under `j4/`, mounted at `/api/j4/<route>`, plus one appended
-`<script>` block in the page. The original code paths still run exactly as they
-did; the selftest proves it section by section.
+## The most Awesome part of JMAK5.1 is that it can repair itself to fit in any device or Operating System, just tell it to fix all boroken parts or tools thats not working on your current device and it will get it done.
 
 ---
 
