@@ -1,5 +1,5 @@
 # JMAK5.1 Full + Test + Development files
-[![How it works](https://www.gitskins.com/api/badge/diagram?repo=aycodewith-tech/jmak5)](https://www.gitskins.com/aycodewith-tech/jmak5)
+[![How it works](https://www.gitskins.com/api/badge/diagram?repo=aycodewith-tech/jmak5-1)](https://www.gitskins.com/aycodewith-tech/jmak5-1)
 
 This build takes the macOS agent harness to **JMAK5.1: a full AI agent automation
 harness**. 20 new feature areas are in.
