@@ -1,0 +1,1421 @@
+"""
+j4/skyvoice.py — the Sky voice bar (voice-only floating window, macOS)
+======================================================================
+
+A small always-on-top glass window that floats over every application, with
+exactly **one** control: the mic.  Tap it and JMAK5 is listening in the same
+frame; tap it again and the sentence is sent to the agent, whose answer is
+written in the bar and spoken out loud.  No text box, no chat history, no
+keyboard — voice only.
+
+Why it is fast (all numbers measured on the dev machine, see _sky_bench.py)
+--------------------------------------------------------------------------
+The normal hold-to-talk path (``ptt.PttEngine.start_recording``) measures
+**553 ms** cold and **171–186 ms** warm per press, because every press pays:
+
+============================  ========  ==========================================
+cost                          measured  in the Sky bar
+============================  ========  ==========================================
+first ``SFSpeechRecognizer``  ~202 ms   paid once at *show*, never on the click
+``AVAudioEngine.inputNode()``  ~216 ms  paid once at *show*, never on the click
+``engine.startAndReturnError`` ~110 ms  **not paid at all** — the engine stays
+                                        running while the bar is on screen
+request + recognition task      ~0.5 ms  paid on the click (this is all that is
+                                        left)
+paint before any audio work       —     the UI switches to "listening" *before*
+                                        the audio call, so the reaction is one
+                                        frame even if a cold start were needed
+============================  ========  ==========================================
+
+The mic engine is therefore *kept warm* (``keep_warm``): ``AVAudioEngine`` runs
+while the bar is visible and simply receives no recognition request until the
+user taps.  macOS shows the orange microphone dot for that whole time, so the
+bar disarms the engine the moment it is hidden and ``keep_warm`` can be turned
+off in the config (click cost then falls back to ~110–180 ms).
+
+Same story on release: ``ptt._AppleSpeechSession`` spends a fixed 150 ms sleep
++ up to 1.6 s grace + 350 ms tail (~2.1 s measured).  ``_HotMic.end()`` waits
+for the recogniser's final callback and returns as soon as it lands, with a
+hard 2.0 s ceiling.
+
+The bar is an AppKit ``NSPanel`` (borderless · non-activating · status level ·
+joins all Spaces · visible over full-screen apps), drawn entirely in
+``drawRect:`` — no NSButton, no web view, no WKWebView round trip.  A
+non-activating panel plus ``acceptsFirstMouse:`` is what makes a **single**
+click work while another app still has focus.
+
+Everything AppKit is imported lazily and every native call is wrapped, so the
+module still imports, still answers its HTTP routes and still publishes state
+on a machine without pyobjc (a headless test, a browser-only run).
+"""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+import threading
+import time
+
+from . import store
+
+STATE_FILE = "j4_sky.json"
+
+#: Global shortcut that summons the bar (⌥Space is free on macOS by default).
+DEFAULT_HOTKEY = "alt+space"
+
+#: Panel geometry (points).  One line of transcript + one line of answer.
+PANEL_W, PANEL_H = 452, 124
+#: Distance from the bottom of the screen.
+MARGIN_BOTTOM = 88
+
+_CFG_DEFAULTS = {
+    "enabled": True,
+    "hotkey": DEFAULT_HOTKEY,
+    "keep_warm": True,      # AVAudioEngine stays hot while the bar is visible
+    "auto_send": True,      # send the sentence to the agent as soon as you stop
+    "auto_speak": True,     # speak the answer
+    "show_latency": True,   # tiny "mic hot in 1.2 ms" badge
+    "width": PANEL_W,
+    "height": PANEL_H,
+    "margin_bottom": MARGIN_BOTTOM,
+}
+
+# ---------------------------------------------------------------------------
+# state (published over HTTP and read by the panel)
+# ---------------------------------------------------------------------------
+_LOCK = threading.RLock()
+_ST = {
+    "phase": "idle",        # idle | listening | stopping | thinking | speaking | error
+    "transcript": "",       # live partial / final sentence
+    "reply": "",            # what the agent answered
+    "error": "",
+    "seq": 0,
+    "since": 0.0,
+    "hot_ms": None,         # last measured click -> mic hot  (ms)
+    "paint_ms": None,       # click -> "listening" painted (ms)
+    "stop_ms": None,        # release -> text available  (ms)
+    "run_ms": None,         # text -> reply              (ms)
+    "engine": "",           # keepwarm | ptt | ""
+    "visible": False,
+    "native": None,         # None = not tried, True/False after
+}
+
+_UI = {"panel": None, "view": None, "timer": None, "tick": 0, "err": ""}
+_CONTEXT: dict = {}
+_HOT = None                 # the keep-warm mic session
+_HOT_LOCK = threading.RLock()
+_PTT = None                 # lazily built fallback (Apple Speech unavailable)
+_SPEAK = {"proc": None, "text": ""}
+_HOTKEY = {"obj": None, "spec": "", "ok": False, "error": ""}
+
+
+# ---------------------------------------------------------------------------
+# config
+# ---------------------------------------------------------------------------
+def _cfg() -> dict:
+    d = store.read_json(STATE_FILE, None)
+    if not isinstance(d, dict):
+        d = {}
+    out = dict(_CFG_DEFAULTS)
+    for k, v in d.items():
+        if k in out:
+            out[k] = v
+    return out
+
+
+def _save_cfg(d: dict) -> bool:
+    return store.write_json(STATE_FILE, d)
+
+
+def settings() -> dict:
+    return _cfg()
+
+
+def set_settings(fields: dict) -> dict:
+    c = _cfg()
+    for k, v in (fields or {}).items():
+        if k not in _CFG_DEFAULTS:
+            continue
+        c[k] = bool(v) if isinstance(_CFG_DEFAULTS[k], bool) else v
+    _save_cfg(c)
+    if "keep_warm" in (fields or {}):
+        if c["keep_warm"] and _ST["visible"]:
+            threading.Thread(target=_arm_quiet, daemon=True, name="sky-warm").start()
+        elif not c["keep_warm"]:
+            _disarm_quiet()
+    if "hotkey" in (fields or {}):
+        install_hotkey(c["hotkey"])
+    return {"ok": True, "settings": c}
+
+
+# ---------------------------------------------------------------------------
+# tiny helpers
+# ---------------------------------------------------------------------------
+def _clip(s, n: int = 150) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _set_phase(phase: str, **fields) -> None:
+    with _LOCK:
+        _ST["phase"] = phase
+        _ST["since"] = time.time()
+        for k, v in fields.items():
+            _ST[k] = v
+        _ST["seq"] += 1
+
+
+def _repaint() -> None:
+    """Ask the view to redraw (no-op when there is no panel)."""
+    v = _UI.get("view")
+    if v is None:
+        return
+
+    def _do():
+        try:
+            v.setNeedsDisplay_(True)
+        except Exception:
+            pass
+    _main(_do)
+
+
+def _anim(on: bool) -> None:
+    """Start / stop the 24 fps repaint timer used while something is moving."""
+    def _do():
+        try:
+            import Cocoa
+        except Exception:
+            return
+        t = _UI.get("timer")
+        if on:
+            if t is None and _UI.get("view") is not None:
+                _UI["timer"] = Cocoa.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    1.0 / 24.0, _UI["view"], "tick:", None, True)
+        elif t is not None:
+            try:
+                t.invalidate()
+            except Exception:
+                pass
+            _UI["timer"] = None
+    _main(_do)
+
+
+def _main(fn):
+    """Run ``fn`` on the Cocoa main thread (AppKit refuses anything else).
+
+    Mirrors ``j4/overlay.py::_apphelper_call``: when the NSApplication run loop
+    is alive the work is queued with ``AppHelper.callAfter``; on the main
+    thread (plain script / tests) it runs inline; from a worker thread without
+    a run loop it is refused and the reason is recorded.
+    """
+    running = False
+    try:
+        import Cocoa
+        app = Cocoa.NSApplication.sharedApplication()
+        running = bool(app and app.isRunning())
+    except Exception:
+        running = False
+    if running:
+        try:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(fn)
+            return True
+        except Exception:
+            pass
+    if threading.current_thread() is threading.main_thread():
+        try:
+            fn()
+            return True
+        except Exception as e:
+            _UI["err"] = f"{type(e).__name__}: {e}"
+            return False
+    _UI["err"] = ("AppKit needs the main thread: run the bar inside JMAK5's own "
+                  "window (python3 app.py), or from a script on the main thread")
+    return False
+
+
+# ---------------------------------------------------------------------------
+# the keep-warm microphone session
+# ---------------------------------------------------------------------------
+class _HotMic:
+    """``SFSpeechRecognizer`` session whose ``AVAudioEngine`` stays running.
+
+    ``arm()``    pay the one-off costs (recogniser, CoreAudio graph, engine
+                 start) **now** — done when the bar is shown.
+    ``begin()``  open a new utterance: allocate a recognition request + task
+                 and start feeding the already-flowing audio.  ~0.5 ms.
+    ``end()``    close the request and return the transcript as soon as the
+                 recogniser delivers its final result (hard ceiling ``timeout``).
+    ``disarm()`` stop the engine so the microphone is really off.
+    """
+
+    def __init__(self, lang: str = "en-US"):
+        self.lang = lang or "en-US"
+        self._lock = threading.RLock()
+        self._recognizer = None
+        self._engine = None
+        self._input = None
+        self._thread = None
+        self._stop = threading.Event()
+        self._arm_evt = threading.Event()
+        self._arm_err = ""
+        self._armed = False
+        self._req = None
+        self._task = None
+        self._partial = ""
+        self._final = ""
+        self._err = ""
+        self._final_evt = threading.Event()
+        self._listening = False
+        self._warmed = False
+        self._ready = False
+
+    # -- lifecycle ---------------------------------------------------------
+    def _live(self) -> bool:
+        """The audio engine is running (may still be priming the recogniser)."""
+        return bool(self._armed and self._engine is not None)
+
+    def is_hot(self) -> bool:
+        """Running *and* primed — a click right now costs ~1 ms."""
+        return bool(self._live() and self._ready)
+
+    def arm(self, timeout: float = 8.0):
+        with self._lock:
+            if self.is_hot():
+                return True, ""
+            self._arm_evt = threading.Event()
+            self._arm_err = ""
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="sky-mic",
+                                            daemon=True)
+            self._thread.start()
+            evt = self._arm_evt
+        evt.wait(timeout)
+        if self._arm_err:
+            return False, self._arm_err
+        if not evt.is_set():
+            return False, "the microphone did not start in time"
+        if not self._warmed:
+            self._warmed = True
+            self.warm()          # open + close one throwaway utterance
+            self.warm(0.02)      # and prime once more: the next begin() is ~1 ms
+        self._ready = True
+        return True, ""
+
+    def disarm(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout)
+        with self._lock:
+            self._armed = False
+            self._engine = None
+            self._input = None
+            self._thread = None
+            self._req = None
+            self._task = None
+            self._listening = False
+            self._warmed = False
+
+    # -- one utterance -----------------------------------------------------
+    def begin(self):
+        with self._lock:
+            if not self._live():
+                return False, "the microphone is not warm"
+            try:
+                import Speech
+                req = Speech.SFSpeechAudioBufferRecognitionRequest.alloc().init()
+            except Exception as e:
+                return False, f"Apple Speech unavailable ({e})"
+            try:
+                req.setShouldReportPartialResults_(True)
+            except Exception:
+                pass
+            try:
+                if bool(self._recognizer.supportsOnDeviceRecognition()):
+                    req.setRequiresOnDeviceRecognition_(True)
+            except Exception:
+                pass
+            self._partial = ""
+            self._final = ""
+            self._err = ""
+            self._final_evt.clear()
+            self._req = req
+            try:
+                self._task = self._recognizer.recognitionTaskWithRequest_resultHandler_(
+                    req, self._handler)
+            except Exception as e:
+                self._req = None
+                return False, f"{type(e).__name__}: {e}"
+            self._listening = True
+        return True, ""
+
+    def warm(self, hold: float = 0.35) -> None:
+        """Open + close one throwaway utterance so the *first* real click does
+        not pay the speech service's one-off connect cost.
+
+        Measured without this: the first begin() costs ~112 ms and every later
+        one ~0.9 ms.  With it, all of them are ~1 ms.
+        """
+        try:
+            ok, _ = self.begin()
+            if not ok:
+                return
+            time.sleep(hold)
+            self.cancel()
+        except Exception:
+            pass
+
+    def partial(self) -> str:
+        return self._partial
+
+    def end(self, timeout: float = 2.0) -> str:
+        with self._lock:
+            if not self._listening and self._req is None:
+                return ""
+            self._listening = False
+            req, task = self._req, self._task
+        if req is not None:
+            try:
+                req.endAudio()
+            except Exception:
+                pass
+            self._final_evt.wait(timeout)
+        with self._lock:
+            text = (self._final or self._partial or "").strip()
+            self._req = None
+            self._task = None
+        if task is not None:
+            try:
+                task.cancel()
+            except Exception:
+                pass
+        return text
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._listening = False
+            req, task = self._req, self._task
+            self._req = None
+            self._task = None
+        try:
+            if req is not None:
+                req.endAudio()
+        except Exception:
+            pass
+        try:
+            if task is not None:
+                task.cancel()
+        except Exception:
+            pass
+
+    # -- internals ---------------------------------------------------------
+    def _handler(self, result, error):
+        try:
+            if error is not None:
+                try:
+                    self._err = str(error.localizedDescription() or error)
+                except Exception:
+                    self._err = str(error)
+                return
+            if result is None:
+                return
+            try:
+                text = str(result.bestTranscription().formattedString() or "")
+            except Exception:
+                text = ""
+            if text:
+                self._partial = text
+                _ST["transcript"] = text
+                _repaint()
+            try:
+                if bool(result.isFinal()):
+                    self._final = text
+                    self._final_evt.set()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _run(self):
+        try:
+            import Speech
+            import Foundation
+            import AVFoundation
+        except Exception as e:
+            self._arm_err = f"Apple Speech framework is not available ({e})"
+            self._arm_evt.set()
+            return
+        engine = None
+        inp = None
+        try:
+            rec = Speech.SFSpeechRecognizer.alloc().initWithLocale_(
+                Foundation.NSLocale.localeWithLocaleIdentifier_(self.lang))
+            if rec is None or not rec.isAvailable():
+                self._arm_err = f"Apple speech recognition is not available for '{self.lang}'"
+                self._arm_evt.set()
+                return
+            self._recognizer = rec
+
+            engine = AVFoundation.AVAudioEngine.alloc().init()
+            inp = engine.inputNode()
+            fmt = inp.outputFormatForBus_(0)
+
+            def _tap(buffer, _when):
+                r = self._req
+                if r is not None:
+                    try:
+                        r.appendAudioPCMBuffer_(buffer)
+                    except Exception:
+                        pass
+            inp.installTapOnBus_bufferSize_format_block_(0, 1024, fmt, _tap)
+            engine.prepare()
+            ok, err = engine.startAndReturnError_(None)
+            if not ok:
+                self._arm_err = f"could not start the microphone ({err})"
+                self._arm_evt.set()
+                return
+            self._engine = engine
+            self._input = inp
+            self._armed = True
+            _ST["warm"] = True
+            self._arm_evt.set()
+
+            # idle: audio keeps flowing into the tap, nothing is recognised
+            # until begin() installs a request.
+            while not self._stop.is_set():
+                self._stop.wait(0.2)
+        except Exception as e:
+            self._arm_err = f"{type(e).__name__}: {e}"
+        finally:
+            self._armed = False
+            _ST["warm"] = False
+            try:
+                if engine is not None:
+                    engine.stop()
+            except Exception:
+                pass
+            try:
+                if inp is not None:
+                    inp.removeTapOnBus_(0)
+            except Exception:
+                pass
+            try:
+                self._arm_evt.set()
+            except Exception:
+                pass
+
+
+def _mic_lang() -> str:
+    """The speech language the rest of JMAK5 is configured with."""
+    try:
+        agent = _CONTEXT.get("agent")
+        s = (agent.settings.get("voice") or {}) if agent is not None else {}
+        return str(s.get("stt_lang") or "en-US")
+    except Exception:
+        return "en-US"
+
+
+def _hot(timeout: float = 8.0):
+    """Return the armed+primed keep-warm session (creating it if needed).
+
+    The lock is held for the whole arm+prime cycle (~1.1 s) so two callers can
+    never start two audio engines: a click that arrives while the bar is still
+    warming waits here and then finds the microphone ready.
+    """
+    global _HOT
+    with _HOT_LOCK:
+        if _HOT is None:
+            _HOT = _HotMic(_mic_lang())
+        hot = _HOT
+        ok, err = hot.arm(timeout)
+    return (hot if ok else None), err
+
+
+def _arm_quiet() -> None:
+    try:
+        _hot()
+    except Exception:
+        pass
+
+
+def _disarm_quiet() -> None:
+    global _HOT
+    with _HOT_LOCK:
+        hot = _HOT
+    if hot is not None:
+        try:
+            hot.cancel()
+            hot.disarm()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# fallback: the app's own hold-to-talk engine (only if Apple Speech is out)
+# ---------------------------------------------------------------------------
+def _fallback_ptt():
+    """A private PttEngine bound to the agent's voice settings (no hotkey)."""
+    global _PTT
+    if _PTT is not None:
+        return _PTT
+    try:
+        import ptt as _ptt_mod
+    except Exception:
+        return None
+    agent = _CONTEXT.get("agent")
+
+    def _notify(d):
+        try:
+            if d.get("partial"):
+                _ST["transcript"] = str(d["partial"])[:400]
+                _repaint()
+        except Exception:
+            pass
+
+    def _settings():
+        try:
+            return (agent.settings.get("voice") or {}) if agent is not None else {}
+        except Exception:
+            return {}
+
+    _PTT = _ptt_mod.PttEngine(settings_getter=_settings, notify=_notify)
+    return _PTT
+
+
+# ---------------------------------------------------------------------------
+# speaking
+# ---------------------------------------------------------------------------
+def _spoken(text: str) -> str:
+    """Shorten a long answer with JMAK5's own summariser (voice.py)."""
+    try:
+        import voice
+        d = voice.summarize_for_speech(text or "")
+        out = str((d or {}).get("spoken") or "").strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return _clip(text, 600)
+
+
+def _speak(text: str) -> None:
+    spoken = _spoken(text)
+    if not spoken:
+        return
+    _SPEAK["text"] = spoken
+    try:
+        proc = subprocess.Popen(["/usr/bin/say", spoken[:1400]])
+    except Exception as e:
+        _ST["error"] = f"say: {type(e).__name__}: {e}"
+        return
+    _SPEAK["proc"] = proc
+    _set_phase("speaking")
+    _anim(True)
+    _repaint()
+
+    def _wait():
+        try:
+            proc.wait(timeout=120)
+        except Exception:
+            pass
+        if _SPEAK.get("proc") is proc and _ST["phase"] == "speaking":
+            _set_phase("idle")
+            _anim(False)
+            _repaint()
+
+    threading.Thread(target=_wait, daemon=True, name="sky-say").start()
+
+
+def _shut_up() -> None:
+    p = _SPEAK.get("proc")
+    _SPEAK["proc"] = None
+    if p is not None:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# the voice state machine (all of it runs off the click / the hotkey)
+# ---------------------------------------------------------------------------
+def listen_start() -> dict:
+    """Click #1 — the microphone is hot in the same event-loop turn."""
+    t0 = time.perf_counter()
+    _shut_up()
+    _set_phase("listening", transcript="", error="", hot_ms=None, stop_ms=None)
+    _anim(True)
+    _repaint()                                   # paint first, pay later
+    _ST["paint_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    hot = _HOT
+    if hot is not None and hot.is_hot():
+        ok, err = hot.begin()                    # ~0.5 ms, stays on this thread
+        _ST["engine"] = "keepwarm"
+        _ST["hot_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not ok:
+            return _fail(err)
+        _repaint()
+        return {"ok": True, "engine": "keepwarm", "hot_ms": _ST["hot_ms"],
+                "paint_ms": _ST["paint_ms"]}
+
+    # cold: nothing warm yet (bar was just shown, or keep_warm is off)
+    def _work():
+        h, err = _hot()
+        if h is None:
+            p = _fallback_ptt()
+            if p is None:
+                _fail(err or "no speech recognition engine is available")
+                return
+            r = p.start_recording(source="sky")
+            _ST["engine"] = "ptt"
+            _ST["hot_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            if not r.get("ok"):
+                _fail(str(r.get("error") or "could not start the microphone"))
+            _repaint()
+            return
+        ok, e = h.begin()
+        _ST["engine"] = "keepwarm"
+        _ST["hot_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not ok:
+            _fail(e)
+        _repaint()
+    threading.Thread(target=_work, daemon=True, name="sky-start").start()
+    return {"ok": True, "starting": True, "paint_ms": _ST["paint_ms"]}
+
+
+def listen_stop() -> dict:
+    """Click #2 — release the mic, get the sentence, send it to the agent."""
+    if _ST["phase"] != "listening":
+        return {"ok": False, "error": f"not listening (phase={_ST['phase']})"}
+    _set_phase("stopping")
+    _repaint()
+
+    def _work():
+        t0 = time.perf_counter()
+        text = ""
+        hot = _HOT
+        if hot is not None and _ST.get("engine") == "keepwarm":
+            text = hot.end(timeout=2.0)
+        else:
+            p = _PTT
+            if p is not None:
+                text = str(p.stop_recording() .get("text") or "")
+        _ST["stop_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        text = " ".join(str(text or "").split())
+        if not text:
+            _set_phase("error", error="did not catch that — tap the mic and speak again")
+            _anim(False)
+            _repaint()
+            return
+        _ST["transcript"] = text
+        _repaint()
+        if not _cfg().get("auto_send", True):
+            _set_phase("idle")
+            _anim(False)
+            _repaint()
+            return
+        _submit(text)
+
+    threading.Thread(target=_work, daemon=True, name="sky-stop").start()
+    return {"ok": True, "stopping": True}
+
+
+def _submit(text: str) -> dict:
+    """Send one sentence to the agent and show + speak the answer."""
+    runner = _CONTEXT.get("run_agent")
+    if not callable(runner):
+        return _fail("no AI runner is configured — start JMAK5 with "
+                     "`python3 app.py` (or open the app) so the bar can talk to the agent")
+    _set_phase("thinking")
+    _anim(True)
+    _repaint()
+    t0 = time.perf_counter()
+
+    def _work():
+        ok, out = False, ""
+        try:
+            ok, out = runner(text, "")
+        except Exception as e:
+            ok, out = False, f"{type(e).__name__}: {e}"
+        _ST["run_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        out = str(out or "").strip()
+        _ST["reply"] = _clip(out, 400)
+        if not ok and not out:
+            _set_phase("error", error="the run failed")
+            _anim(False)
+            _repaint()
+            return
+        if _cfg().get("auto_speak", True):
+            _speak(out)
+        else:
+            _set_phase("idle")
+            _anim(False)
+            _repaint()
+    threading.Thread(target=_work, daemon=True, name="sky-run").start()
+    return {"ok": True, "thinking": True}
+
+
+def interrupt() -> dict:
+    """Stop whatever the bar is doing (mic, run, voice)."""
+    _shut_up()
+    try:
+        fn = _CONTEXT.get("cancel_run")
+        if callable(fn):
+            fn()
+    except Exception:
+        pass
+    hot = _HOT
+    try:
+        if hot is not None:
+            hot.cancel()
+    except Exception:
+        pass
+    if _PTT is not None and _ST.get("engine") == "ptt":
+        try:
+            _PTT.stop_recording(cancel=True)
+        except Exception:
+            pass
+    _set_phase("idle")
+    _anim(False)
+    _repaint()
+    return {"ok": True}
+
+
+def _fail(msg: str) -> dict:
+    _set_phase("error", error=_clip(msg, 300))
+    _anim(False)
+    _repaint()
+    return {"ok": False, "error": msg}
+
+
+def on_click() -> dict:
+    """The one thing the mic button does."""
+    phase = _ST["phase"]
+    if phase in ("idle", "error"):
+        return listen_start()
+    if phase == "listening":
+        return listen_stop()
+    return interrupt()
+
+
+# ---------------------------------------------------------------------------
+# the native panel — AppKit, drawn by hand, no subviews, no web view
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# painting — plain functions (see the note in _build_panel about selectors)
+# ---------------------------------------------------------------------------
+def _p_col(C, r, g, b, a=1.0):
+    return C.NSColor.colorWithCalibratedRed_green_blue_alpha_(r, g, b, a)
+
+
+def _p_ring(C, cx, cy, r, width, color):
+    p = C.NSBezierPath.bezierPathWithOvalInRect_(C.NSMakeRect(cx - r, cy - r, 2 * r, 2 * r))
+    p.setLineWidth_(width)
+    color.set()
+    p.stroke()
+
+
+def _p_disc(C, cx, cy, r, color):
+    p = C.NSBezierPath.bezierPathWithOvalInRect_(C.NSMakeRect(cx - r, cy - r, 2 * r, 2 * r))
+    color.set()
+    p.fill()
+
+
+def _p_mic(C, cx, cy, color, scale=1.0):
+    """A microphone glyph: capsule body + cradle arc + stem."""
+    bw, bh = 11.0 * scale, 19.0 * scale
+    body = C.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        C.NSMakeRect(cx - bw / 2.0, cy - bh / 2.0 + 3.5 * scale, bw, bh),
+        bw / 2.0, bw / 2.0)
+    color.set()
+    body.fill()
+    cradle = C.NSBezierPath.bezierPath()
+    cradle.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
+        C.NSMakePoint(cx, cy + 1.0 * scale), 10.5 * scale, 200.0, 340.0, False)
+    cradle.setLineWidth_(2.2 * scale)
+    cradle.setLineCapStyle_(1)
+    color.set()
+    cradle.stroke()
+    stem = C.NSBezierPath.bezierPath()
+    stem.moveToPoint_(C.NSMakePoint(cx, cy - 9.5 * scale))
+    stem.lineToPoint_(C.NSMakePoint(cx, cy - 13.5 * scale))
+    stem.setLineWidth_(2.2 * scale)
+    stem.setLineCapStyle_(1)
+    color.set()
+    stem.stroke()
+
+
+def _p_text(C, s, x, y, tw, th, size, color, weight=None, align=0):
+    try:
+        font = (C.NSFont.systemFontOfSize_weight_(size, weight)
+                if weight is not None else C.NSFont.systemFontOfSize_(size))
+        para = C.NSMutableParagraphStyle.alloc().init()
+        para.setLineBreakMode_(C.NSLineBreakByTruncatingTail)
+        if align:
+            para.setAlignment_(align)
+        attrs = {C.NSFontAttributeName: font,
+                 C.NSForegroundColorAttributeName: color,
+                 C.NSParagraphStyleAttributeName: para}
+        C.NSString.stringWithString_(s or "").drawInRect_withAttributes_(
+            C.NSMakeRect(x, y, tw, th), attrs)
+    except Exception as e:
+        _UI["err"] = f"text: {type(e).__name__}: {e}"
+
+
+def _accent(C):
+    ph = _ST["phase"]
+    if ph == "listening":
+        return _p_col(C, 0.32, 0.55, 1.00)
+    if ph in ("thinking", "stopping"):
+        return _p_col(C, 0.62, 0.66, 0.78)
+    if ph == "speaking":
+        return _p_col(C, 0.20, 0.80, 0.52)
+    if ph == "error":
+        return _p_col(C, 1.00, 0.42, 0.38)
+    return _p_col(C, 0.86, 0.89, 0.96)
+
+
+def _paint(view, C, rect, w, h):
+    C.NSColor.clearColor().set()
+    C.NSRectFill(rect)
+    ph = _ST["phase"]
+    acc = _accent(C)
+    cx, cy = 52.0, h / 2.0
+    t = _UI["tick"] / 24.0
+    white = _p_col(C, 1, 1, 1, 0.97)
+    dim = _p_col(C, 1, 1, 1, 0.52)
+    faint = _p_col(C, 1, 1, 1, 0.30)
+
+    # --- the mic button ---------------------------------------------------
+    _p_disc(C, cx, cy, 29.0, _p_col(C, 1, 1, 1, 0.10))
+    if ph == "listening":
+        for i in range(2):
+            pr = (t * 0.9 + i * 0.5) % 1.0
+            _p_ring(C, cx, cy, 29.0 + 9.0 * pr, 2.0,
+                    _p_col(C, acc.redComponent(), acc.greenComponent(),
+                           acc.blueComponent(), 0.34 * (1.0 - pr)))
+        _p_disc(C, cx, cy, 29.0, acc)
+        _p_mic(C, cx, cy, C.NSColor.whiteColor())
+    elif ph in ("thinking", "stopping"):
+        _p_ring(C, cx, cy, 29.0, 2.0, _p_col(C, 1, 1, 1, 0.18))
+        a0 = (t * 260.0) % 360.0
+        arc = C.NSBezierPath.bezierPath()
+        arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
+            C.NSMakePoint(cx, cy), 26.0, a0, a0 + 96.0, False)
+        arc.setLineWidth_(3.0)
+        arc.setLineCapStyle_(1)
+        acc.set()
+        arc.stroke()
+        _p_mic(C, cx, cy, _p_col(C, 1, 1, 1, 0.55), 0.86)
+    elif ph == "speaking":
+        _p_disc(C, cx, cy, 29.0, acc)
+        _p_ring(C, cx, cy, 29.0 + 3.0 * math.sin(t * 7.0), 2.0, _p_col(C, 1, 1, 1, 0.35))
+        _p_mic(C, cx, cy, C.NSColor.whiteColor())
+    elif ph == "error":
+        _p_disc(C, cx, cy, 29.0, _p_col(C, 1, 0.42, 0.38, 0.22))
+        _p_ring(C, cx, cy, 29.0, 2.0, acc)
+        _p_mic(C, cx, cy, acc)
+    else:
+        _p_mic(C, cx, cy, acc)
+
+    # --- the text column --------------------------------------------------
+    tx, tw = 98.0, w - 98.0 - 28.0
+    if ph == "listening":
+        main_txt = _clip(_ST["transcript"], 90) or "Listening\u2026"
+        if _ST.get("hot_ms") is None:
+            sub = "opening the microphone\u2026"
+        else:
+            sub = "tap again to send" if _ST["transcript"] else "speak now"
+    elif ph == "stopping":
+        main_txt = _clip(_ST["transcript"], 90) or "Listening\u2026"
+        sub = "finishing\u2026"
+    elif ph == "thinking":
+        main_txt = _clip(_ST["transcript"], 90)
+        sub = "thinking\u2026"
+    elif ph == "speaking":
+        main_txt = _clip(_ST["reply"], 110) or _clip(_ST["transcript"], 90)
+        sub = "tap to interrupt"
+    elif ph == "error":
+        main_txt = _clip(_ST["error"], 110)
+        sub = "tap the mic to try again"
+    else:
+        main_txt = _clip(_ST["reply"], 110) or "Tap the mic and talk"
+        sub = "tap to talk" if not _ST["reply"] else "tap to talk again"
+
+    _p_text(C, main_txt, tx, h / 2.0 + 2.0, tw, 44.0, 15.0, white, C.NSFontWeightMedium)
+    _p_text(C, sub, tx, h / 2.0 - 22.0, tw, 18.0, 11.0, acc if ph == "listening" else dim)
+
+    # --- timing badge (the proof of responsiveness) -----------------------
+    if _cfg().get("show_latency", True) and _ST.get("hot_ms") is not None:
+        badge = "mic hot in %.1f ms" % float(_ST["hot_ms"])
+        if _ST.get("stop_ms") is not None:
+            badge += " \u00b7 text in %.0f ms" % float(_ST["stop_ms"])
+        _p_text(C, badge, w - 210.0, 8.0, 190.0, 14.0, 9.0, faint, None, 1)
+
+    # --- close button -----------------------------------------------------
+    ccx, ccy = w - 22.0, h - 22.0
+    _p_disc(C, ccx, ccy, 9.5, _p_col(C, 1, 1, 1, 0.10))
+    x = C.NSBezierPath.bezierPath()
+    x.moveToPoint_(C.NSMakePoint(ccx - 4.0, ccy - 4.0))
+    x.lineToPoint_(C.NSMakePoint(ccx + 4.0, ccy + 4.0))
+    x.moveToPoint_(C.NSMakePoint(ccx + 4.0, ccy - 4.0))
+    x.lineToPoint_(C.NSMakePoint(ccx - 4.0, ccy + 4.0))
+    x.setLineWidth_(1.6)
+    x.setLineCapStyle_(1)
+    faint.set()
+    x.stroke()
+
+
+def _build_panel():
+    """Create the NSPanel once.  MUST run on the Cocoa main thread."""
+    if _UI["panel"] is not None:
+        return True
+    try:
+        import Cocoa
+    except Exception as e:
+        _UI["err"] = f"pyobjc AppKit missing: {e}"
+        _ST["native"] = False
+        return False
+    try:
+        cfg = _cfg()
+        w = float(cfg["width"])
+        h = float(cfg["height"])
+
+        win = Cocoa.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            Cocoa.NSMakeRect(0, 0, w, h),
+            Cocoa.NSWindowStyleMaskBorderless | Cocoa.NSWindowStyleMaskNonactivatingPanel,
+            Cocoa.NSBackingStoreBuffered, False)
+        win.setLevel_(Cocoa.NSStatusWindowLevel)
+        win.setOpaque_(False)
+        win.setBackgroundColor_(Cocoa.NSColor.clearColor())
+        win.setHasShadow_(True)
+        win.setHidesOnDeactivate_(False)
+        win.setMovableByWindowBackground_(True)
+        try:
+            win.setBecomesKeyOnlyIfNeeded_(True)
+        except Exception:
+            pass
+        try:
+            win.setCollectionBehavior_(
+                Cocoa.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | Cocoa.NSWindowCollectionBehaviorFullScreenAuxiliary
+                | Cocoa.NSWindowCollectionBehaviorStationary)
+        except Exception:
+            pass
+
+        # --- glass background -------------------------------------------
+        try:
+            bg = Cocoa.NSVisualEffectView.alloc().initWithFrame_(
+                Cocoa.NSMakeRect(0, 0, w, h))
+            bg.setMaterial_(Cocoa.NSVisualEffectMaterialHUDWindow)
+            bg.setBlendingMode_(Cocoa.NSVisualEffectBlendingModeBehindWindow)
+            bg.setState_(Cocoa.NSVisualEffectStateActive)
+            bg.setWantsLayer_(True)
+            bg.layer().setCornerRadius_(h / 2.0)
+            bg.layer().setMasksToBounds_(True)
+            win.setContentView_(bg)
+            host = bg
+        except Exception:
+            host = Cocoa.NSView.alloc().initWithFrame_(Cocoa.NSMakeRect(0, 0, w, h))
+            host.setWantsLayer_(True)
+            host.layer().setBackgroundColor_(
+                Cocoa.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.09, 0.10, 0.13, 0.92).CGColor())
+            host.layer().setCornerRadius_(h / 2.0)
+            host.layer().setMasksToBounds_(True)
+            win.setContentView_(host)
+
+        # --- the one view that draws everything --------------------------
+        # Every drawing helper lives at module level (plain Python functions).
+        # A method on an NSObject subclass must follow pyobjc's selector rule
+        # (one underscore per colon), otherwise calling it raises
+        # BadPrototypeError — so the painters are NOT methods.
+        class _SkyView(Cocoa.NSView):
+            _w = w
+            _h = h
+
+            # a single click must land even while another app still has focus
+            def acceptsFirstMouse_(self, event):
+                return True
+
+            def isFlipped(self):
+                return False
+
+            def tick_(self, _timer):
+                _UI["tick"] += 1
+                try:
+                    self.setNeedsDisplay_(True)
+                except Exception:
+                    pass
+
+            def mouseDown_(self, event):
+                try:
+                    p = self.convertPoint_fromView_(event.locationInWindow(), None)
+                    if p.x >= self._w - 36 and p.y >= self._h - 36:
+                        hide()
+                        return
+                    on_click()
+                except Exception as e:
+                    _ST["error"] = f"{type(e).__name__}: {e}"
+                    try:
+                        self.setNeedsDisplay_(True)
+                    except Exception:
+                        pass
+
+            def drawRect_(self, rect):
+                try:
+                    _paint(self, Cocoa, rect, self._w, self._h)
+                except Exception as e:
+                    _UI["err"] = f"draw: {type(e).__name__}: {e}"
+
+        view = _SkyView.alloc().initWithFrame_(Cocoa.NSMakeRect(0, 0, w, h))
+        try:
+            view.setWantsLayer_(True)
+        except Exception:
+            pass
+        host.addSubview_(view)
+        _UI["panel"] = win
+        _UI["view"] = view
+        _ST["native"] = True
+        return True
+    except Exception as e:
+        _UI["err"] = f"panel: {type(e).__name__}: {e}"
+        _ST["native"] = False
+        return False
+
+
+def _place(win) -> None:
+    """Bottom-centre of the screen the user is working on."""
+    try:
+        import Cocoa
+        cfg = _cfg()
+        w = float(cfg["width"])
+        h = float(cfg["height"])
+        scr = Cocoa.NSScreen.mainScreen() or Cocoa.NSScreen.screens()[0]
+        f = scr.visibleFrame()
+        x = f.origin.x + (f.size.width - w) / 2.0
+        y = f.origin.y + float(cfg.get("margin_bottom", MARGIN_BOTTOM))
+        win.setFrame_display_(Cocoa.NSMakeRect(x, y, w, h), True)
+    except Exception as e:
+        _UI["err"] = f"place: {type(e).__name__}: {e}"
+
+
+# ---------------------------------------------------------------------------
+# public control (called from the HTTP routes, the hotkey and the click)
+# ---------------------------------------------------------------------------
+def show() -> dict:
+    """Show the bar.  Warms the microphone in the background."""
+    if not _cfg().get("enabled", True):
+        return {"ok": False, "error": "the Sky voice bar is turned off in its settings"}
+    done = threading.Event()
+    out = {"ok": False}
+
+    def _do():
+        try:
+            ok = _build_panel()
+            win = _UI["panel"]
+            if win is not None:
+                _place(win)
+                win.orderFrontRegardless()
+                try:
+                    win.invalidateShadow()
+                except Exception:
+                    pass
+                _ST["visible"] = True
+                out["ok"] = True
+                out["native"] = True
+                try:
+                    _UI["view"].setNeedsDisplay_(True)
+                except Exception:
+                    pass
+        except Exception as e:
+            _UI["err"] = f"{type(e).__name__}: {e}"
+        finally:
+            done.set()
+
+    if not _main(_do):
+        return {"ok": False, "native": False, "error": _UI["err"]}
+    done.wait(3.0)
+    if out.get("ok"):
+        _set_phase("idle")
+        _anim(False)
+        if _cfg().get("keep_warm", True):
+            threading.Thread(target=_arm_quiet, daemon=True, name="sky-warm").start()
+    return {"ok": bool(out.get("ok")), "visible": bool(_ST["visible"]),
+            "native": bool(_UI["panel"] is not None),
+            "error": _UI["err"], "phase": _ST["phase"]}
+
+
+def hide() -> dict:
+    if _ST["phase"] in ("listening", "stopping", "thinking", "speaking"):
+        interrupt()
+    _anim(False)
+    # never block the click / the HTTP thread while the audio engine stops
+    threading.Thread(target=_disarm_quiet, daemon=True, name="sky-disarm").start()
+
+    def _do():
+        win = _UI["panel"]
+        if win is not None:
+            win.orderOut_(None)
+        _ST["visible"] = False
+    _main(_do)
+    _ST["visible"] = False
+    return {"ok": True, "visible": False}
+
+
+def toggle() -> dict:
+    if _ST["visible"]:
+        return hide()
+    return show()
+
+
+def state() -> dict:
+    with _LOCK:
+        d = dict(_ST)
+    d["ok"] = True
+    d["hot"] = bool(_HOT is not None and _HOT.is_hot())
+    d["settings"] = _cfg()
+    d["hotkey"] = dict(_HOTKEY)
+    d["ui_error"] = _UI["err"]
+    d["frame"] = None
+    try:
+        win = _UI["panel"]
+        if win is not None:
+            f = win.frame()
+            d["frame"] = {"x": f.origin.x, "y": f.origin.y,
+                          "w": f.size.width, "h": f.size.height}
+            d["level"] = int(win.level())
+            d["visible"] = bool(win.isVisible())
+    except Exception:
+        pass
+    return d
+
+
+# ---------------------------------------------------------------------------
+# global hotkey (same Quartz tap the rest of JMAK5 uses)
+# ---------------------------------------------------------------------------
+def install_hotkey(spec: str = "") -> dict:
+    spec = (spec or _cfg().get("hotkey") or DEFAULT_HOTKEY).strip()
+    if not spec:
+        return {"ok": False, "error": "no hotkey configured"}
+    old = _HOTKEY.get("obj")
+    if old is not None:
+        try:
+            if old.spec == spec:
+                return {"ok": bool(_HOTKEY.get("ok")), "hotkey": spec, "reused": True,
+                        "error": _HOTKEY.get("error", "")}
+            old.set_spec(spec)
+            _HOTKEY["spec"] = spec
+            return {"ok": bool(_HOTKEY.get("ok")), "hotkey": spec, "reused": True,
+                    "error": _HOTKEY.get("error", "")}
+        except Exception:
+            pass
+    try:
+        import ptt
+        hk = ptt.GlobalHotkey(spec, on_down=lambda: _main(toggle), on_up=lambda: None)
+        started = hk.start()
+        alive = False
+        try:
+            alive = bool(hk._thread and hk._thread.is_alive())
+        except Exception:
+            pass
+        _HOTKEY.update({"obj": hk, "spec": spec, "ok": bool(started)})
+        if started:
+            _HOTKEY["error"] = ""
+            return {"ok": True, "hotkey": spec,
+                    "backend": getattr(hk, "_backend", "") or ""}
+        _HOTKEY["error"] = (hk.reason or "grant Accessibility permission to JMAK5 "
+                            "(System Settings ▸ Privacy & Security ▸ Accessibility)")
+        return {"ok": False, "hotkey": spec, "registered": alive,
+                "error": _HOTKEY["error"]}
+    except Exception as e:
+        _HOTKEY["error"] = f"{type(e).__name__}: {e}"
+        return {"ok": False, "error": _HOTKEY["error"]}
+
+
+# ---------------------------------------------------------------------------
+# boot hooks
+# ---------------------------------------------------------------------------
+def boot(context: dict):
+    _CONTEXT.update(context or {})
+    return "sky voice bar ready"
+
+
+def start_background(context: dict) -> str:
+    _CONTEXT.update(context or {})
+    cfg = _cfg()
+    if not cfg.get("enabled", True):
+        return "turned off in settings"
+    # pay the ~200 ms SFSpeechRecognizer initialisation now, not on the click
+    def _prewarm():
+        try:
+            import ptt
+            ptt.apple_speech_available(_mic_lang(), request=False)
+        except Exception:
+            pass
+    threading.Thread(target=_prewarm, daemon=True, name="sky-prewarm").start()
+    r = install_hotkey(cfg.get("hotkey") or DEFAULT_HOTKEY)
+    return ("hotkey " + (cfg.get("hotkey") or DEFAULT_HOTKEY)) if r.get("ok") \
+        else ("hotkey not registered: " + str(r.get("error", ""))[:80])
+
+
+def shutdown() -> str:
+    try:
+        interrupt()
+    except Exception:
+        pass
+    _disarm_quiet()
+    hk = _HOTKEY.get("obj")
+    if hk is not None:
+        try:
+            hk.stop()
+        except Exception:
+            pass
+        _HOTKEY["obj"] = None
+    return "sky voice bar stopped"
+
+
+# ---------------------------------------------------------------------------
+# HTTP routes  →  /api/j4/sky*
+# ---------------------------------------------------------------------------
+def get_state(qs):
+    return state()
+
+
+def post_show(body):
+    return show()
+
+
+def post_hide(body):
+    return hide()
+
+
+def post_toggle(body):
+    return toggle()
+
+
+def post_listen(body):
+    b = body or {}
+    if "on" in b and not b.get("on"):
+        return listen_stop()
+    return listen_start()
+
+
+def post_stop(body):
+    return listen_stop()
+
+
+def post_interrupt(body):
+    return interrupt()
+
+
+def post_click(body):
+    return on_click()
+
+
+def post_settings(body):
+    return set_settings(body or {})
+
+
+def post_hotkey(body):
+    return install_hotkey((body or {}).get("hotkey", ""))
+
+
+GET = {
+    "sky": get_state,
+}
+POST = {
+    "sky/show": post_show,
+    "sky/hide": post_hide,
+    "sky/toggle": post_toggle,
+    "sky/listen": post_listen,
+    "sky/stop": post_stop,
+    "sky/click": post_click,
+    "sky/interrupt": post_interrupt,
+    "sky/settings": post_settings,
+    "sky/hotkey": post_hotkey,
+}
+
+
+# ---------------------------------------------------------------------------
+# self-test:  python3 -m j4.skyvoice          (headless state machine)
+#              python3 -m j4.skyvoice --demo   (real panel for 8 s + png)
+# ---------------------------------------------------------------------------
+def _selftest() -> int:
+    ok = True
+
+    def chk(name, cond, extra=""):
+        nonlocal ok
+        print(f"  [{'PASS' if cond else 'FAIL'}] {name} {extra}")
+        ok = ok and bool(cond)
+
+    print("skyvoice self-test")
+    ns = {"seen": []}
+    _CONTEXT["run_agent"] = lambda text, agent="": (ns["seen"].append(text) or (True, "run ok: " + text))
+    _CONTEXT["cancel_run"] = lambda: None
+    chk("routes", "sky" in GET and "sky/show" in POST and "sky/click" in POST)
+    chk("settings load", isinstance(settings(), dict), str(settings()))
+    r = set_settings({"auto_speak": False})
+    chk("settings save", r.get("ok") and settings()["auto_speak"] is False)
+    set_settings({"auto_speak": True})
+    chk("initial phase idle", state()["phase"] == "idle")
+    # a headless run has no NSApp: the panel is built inline and never enters
+    # the screen — hide() must still always answer truthfully
+    sh = show()
+    chk("show() answers", "ok" in sh and "native" in sh, json.dumps(sh)[:160])
+    chk("hide() answers", hide().get("visible") is False)
+    set_settings({"auto_speak": False})
+    _set_phase("idle", transcript="")
+    # drive the state machine without a mic: fake a warm session
+    class _Fake:
+        is_hot = staticmethod(lambda: True)
+        def begin(self): return True, ""
+        def end(self, timeout=2.0): return "hello agent"
+        def cancel(self): pass
+    globals()["_HOT"] = _Fake()
+    chk("listen_start", listen_start().get("ok"), json.dumps({k: _ST[k] for k in ("hot_ms", "paint_ms")}))
+    chk("phase listening", state()["phase"] == "listening")
+    chk("listen_stop", listen_stop().get("ok"))
+    time.sleep(1.2)
+    chk("text reached the agent", ns["seen"] and ns["seen"][0] == "hello agent", str(ns["seen"]))
+    chk("reply shown", bool(state()["reply"]), state()["reply"])
+    chk("back to idle", state()["phase"] == "idle", state()["phase"])
+    chk("interrupt", interrupt().get("ok") and state()["phase"] == "idle")
+    globals()["_HOT"] = None
+    set_settings({"auto_speak": True})
+    print("RESULT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def _demo(seconds: float = 8.0) -> int:
+    """Build the real panel, run the real run loop, save a screenshot."""
+    import Cocoa
+    app = Cocoa.NSApplication.sharedApplication()
+    app.setActivationPolicy_(Cocoa.NSApplicationActivationPolicyAccessory)
+    print("show:", show())
+    print("armed:", _HOT.is_hot() if _HOT is not None else False)
+    # a scripted run through the states so the screenshot has something to show
+    t0 = time.time()
+    step = 0
+    rl = Cocoa.NSRunLoop.currentRunLoop()
+    while time.time() - t0 < seconds:
+        rl.runMode_beforeDate_(Cocoa.NSDefaultRunLoopMode,
+                               Cocoa.NSDate.dateWithTimeIntervalSinceNow_(0.05))
+        el = time.time() - t0
+        if step == 0 and el > 0.7:
+            _ST["transcript"] = "what is on my screen right now"
+            _ST["phase"] = "listening"
+            step = 1
+        if step == 1 and el > 2.0:
+            break
+    print("state:", json.dumps({k: state()[k] for k in
+                                ("phase", "visible", "native", "hot", "frame", "level")}))
+    return 0
+
+
+if __name__ == "__main__":
+    if "--demo" in sys.argv:
+        raise SystemExit(_demo(float(sys.argv[-1]) if sys.argv[-1].replace(".", "").isdigit() else 8.0))
+    raise SystemExit(_selftest())
